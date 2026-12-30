@@ -3,8 +3,8 @@
  * Gear Works Sandbox Runtime
  */
 
-// const EDITOR_ORIGIN = "https://gearworks.org";
-const EDITOR_ORIGIN = "http://127.0.0.1:8000";
+const EDITOR_ORIGIN = "https://gearworks.org";
+//const EDITOR_ORIGIN = "http://127.0.0.1:8000";
 
 const canvas = document.getElementById("cvs");
 
@@ -224,6 +224,7 @@ function gw_handleWorkerMessage(message) {
                 `[Gear Works Sandbox] ${data.fps} FPS (${data.elapsed}ms)`
             );
             break;
+
         case "GW_CONSOLE":
             gw_sendConsole(data.message, data.level);
             break;
@@ -291,7 +292,7 @@ function gw_sendInput(data) {
     });
 }
 
-canvas.addEventListener("mousemove", function(event) {
+window.addEventListener("mousemove", function(event) {
     const rect = canvas.getBoundingClientRect();
 
     const x = Math.floor(
@@ -309,21 +310,21 @@ canvas.addEventListener("mousemove", function(event) {
     });
 });
 
-canvas.addEventListener("keydown", function(event) {
+window.addEventListener("keydown", function(event) {
     gw_sendInput({
         type: "keydown",
         key: event.key
     });
 });
 
-canvas.addEventListener("keyup", function(event) {
+window.addEventListener("keyup", function(event) {
     gw_sendInput({
         type: "keyup",
         key: event.key
     });
 });
 
-canvas.addEventListener("pointerdown", function() {
+window.addEventListener("pointerdown", function() {
     canvas.focus();
 });
 
