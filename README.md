@@ -1,67 +1,68 @@
 # Gear Works Sandbox
 
-**The isolated project execution environment for Gear Works.**
+The isolated JavaScript execution environment for [Gear Works](https://gearworks.org).
 
-The Gear Works Sandbox is a browser-based JavaScript execution environment designed to run projects created in the [Gear Works Editor](https://gearworks.org/editor).
+The Gear Works Sandbox runs student-created projects independently of the main Gear Works editor. It provides a controlled runtime for executing JavaScript, rendering graphics, handling input, playing audio, and communicating with the editor.
 
-It provides a dedicated runtime for executing user-created projects, rendering graphics, processing input, playing audio, and communicating with the Gear Works editor.
-
-**Production URL:** https://sandbox.gearworks.org  
-**Repository:** https://github.com/hiruevan/gearworks-sandbox  
-**Main Project:** https://github.com/hiruevan/gearworks
+**Production:** https://sandbox.gearworks.org  
+**Main Website:** https://gearworks.org  
+**Main Repository:** https://github.com/hiruevan/gearworks  
+**Sandbox Repository:** https://github.com/hiruevan/gearworks-sandbox
 
 ---
 
 ## Overview
 
-The sandbox is responsible for executing Gear Works projects independently of the main editor.
+The Gear Works Sandbox is designed to separate user-created JavaScript from the main editor.
 
-Rather than executing user-created JavaScript directly inside the editor, Gear Works loads the sandbox in a separate frame. The sandbox then creates a dedicated Web Worker to execute the project.
+Instead of executing project code directly inside the editor, Gear Works loads the sandbox in a separate iframe. The sandbox then creates a dedicated Web Worker to execute the project.
 
-This separation helps protect the editor from project execution errors, unresponsive code, and other problems that might otherwise interfere with the editing environment.
+This architecture helps prevent project execution from interfering with the editor and provides mechanisms for monitoring, limiting, and terminating project execution.
 
-The sandbox also provides a simplified programming interface that allows projects to interact with the canvas, keyboard, mouse, and project assets.
-
-### Main Features
+### Features
 
 - **Isolated execution:** Projects execute in a dedicated Web Worker.
-- **Canvas rendering:** Projects draw graphics using the HTML Canvas 2D API.
-- **Input handling:** Mouse and keyboard input are passed to running projects.
-- **Asset management:** Images and sounds are loaded and made available to projects.
-- **Audio playback:** Projects can play sounds and loop audio.
-- **Error reporting:** Syntax errors, runtime errors, and unresponsive projects are reported to the editor.
-- **Execution monitoring:** A heartbeat system monitors project responsiveness.
-- **Restricted environment:** Content Security Policy restrictions limit the sandbox's access to external resources.
+- **Canvas rendering:** Graphics are rendered using `OffscreenCanvas` and the Canvas 2D API.
+- **Input handling:** Keyboard and mouse input are communicated to running projects.
+- **Asset support:** Projects can access their supplied images and sounds.
+- **Audio playback:** Projects can play and loop audio.
+- **Syntax validation:** Acorn detects JavaScript syntax errors before execution.
+- **Error reporting:** Syntax errors, runtime exceptions, and project failures are reported to the editor with useful source locations.
+- **Execution monitoring:** A heartbeat watchdog detects unresponsive projects and terminates their workers.
+- **Allocation protection:** Instrumented allocation budgets and resource-specific limits help prevent excessive resource consumption.
+- **Session validation:** Communication between the editor and sandbox is restricted using origin, source-window, initialization, and session-token checks.
+- **Content restrictions:** Content Security Policy restrictions limit access to external resources.
 
 ---
 
 ## Architecture
 
-The sandbox consists of three primary components.
+The sandbox consists of several components that work together to execute projects.
 
 | File | Responsibility |
 |---|---|
-| `runtime.html` | Entry point for the sandbox environment. |
-| `runtime.js` | Handles communication with the editor, input, audio, and project lifecycle. |
-| `projectWorker.js` | Creates and manages the environment in which projects execute. |
-| `gearworks-library.js` | Provides the Gear Works programming API. |
-| `acorn.js` | JavaScript parser used to validate project syntax. |
-| `runtime.css` | Styles the sandbox canvas. |
+| `runtime.html` | Entry point for the sandbox iframe. |
+| `runtime.css` | Styles the sandbox runtime and canvas. |
+| `runtime.js` | Handles editor communication, session management, input, audio, and project lifecycle. |
+| `projectWorker.js` | Initializes the dedicated worker and project execution environment. |
+| `projectExecutor.js` | Provides the project execution environment, programming API, instrumentation, and resource protections. |
+| `acorn.js` | JavaScript parser used for syntax validation. |
+| `CNAME` | Configures the production GitHub Pages domain. |
 
 ### Execution Flow
-
-The project execution process follows this general sequence:
 
 1. The Gear Works editor loads `runtime.html` in an iframe.
 2. The sandbox announces that its runtime has loaded.
 3. The editor initializes a session using `GW_INIT` and a session token.
-4. The sandbox validates the session and responds with `GW_READY`.
-5. When a project is started, the editor sends its source code and assets using `GW_RUN`.
-6. The sandbox creates a Web Worker and transfers control of the canvas using `OffscreenCanvas`.
-7. The worker loads the Gear Works library and validates the project using Acorn.
-8. The project executes inside the worker.
-9. The worker communicates with the runtime, which forwards relevant messages to the editor.
-10. The runtime monitors execution and handles project termination.
+4. The sandbox validates the initialization message and responds with `GW_READY`.
+5. When a project starts, the editor sends its source code and assets through `GW_RUN`.
+6. The runtime transfers the canvas using `transferControlToOffscreen()`.
+7. The runtime creates a dedicated Web Worker.
+8. The worker initializes the project execution environment and loads the project executor.
+9. Acorn validates the project's JavaScript source.
+10. The project executes inside the worker.
+11. The worker communicates with the runtime, which forwards relevant messages to the editor.
+12. The runtime monitors project responsiveness and handles project termination.
 
 ### Component Relationships
 
@@ -70,39 +71,41 @@ The project execution process follows this general sequence:
                          |
                          | postMessage
                          |
-                 SANDBOX RUNTIME
+                  SANDBOX IFRAME
                     runtime.html
-                    runtime.js
+                         |
+                     runtime.js
                          |
               +----------+----------+
               |                     |
-        Canvas / Input          Audio / Messages
+        Input / Audio          Message Handling
               |
-              | GW_START
+              | OffscreenCanvas
               |
-          PROJECT WORKER
+         PROJECT WORKER
           projectWorker.js
               |
-         +----+----+
-         |         |
-    Acorn.js   Gear Works
-               Library
-                   |
-              Project Code
-               main.js
+        projectExecutor.js
+              |
+       +------+------+ 
+       |             |
+    Acorn.js     Project Code
+                  main.js
 ```
 
 ---
 
-## Project Programming API
+## Project Execution Environment
 
-Projects execute with several predefined global variables and functions.
+Projects execute in a dedicated Web Worker rather than directly inside the editor or sandbox's main thread.
+
+The execution environment provides several predefined global variables and functions.
 
 ### `forever()`
 
 The `forever()` function is the primary project loop.
 
-It is called repeatedly using `requestAnimationFrame` while the project is running.
+It is called repeatedly while the project is running and is intended for animations, game logic, and continuously updated graphics.
 
 ```javascript
 function forever() {
@@ -110,35 +113,32 @@ function forever() {
 }
 ```
 
-Use this function for animations, game logic, and continuously updated graphics.
-
 ### `draw`
 
-`draw` provides access to the Canvas 2D rendering context.
+The `draw` object provides access to the Canvas 2D rendering context, along with additional Gear Works functionality.
 
-It supports the standard Canvas 2D API, along with additional Gear Works functions.
-
-**Background**
+For example:
 
 ```javascript
 draw.background("white");
+
+draw.fillStyle = "red";
+draw.fillRect(50, 50, 100, 100);
 ```
 
-Fills the entire canvas with the specified color.
-
-**Images**
+Images can be drawn using:
 
 ```javascript
 draw.image("player.png", 100, 100);
 ```
 
-Images can also be drawn with custom dimensions:
+Custom dimensions are also supported:
 
 ```javascript
 draw.image("player.png", 100, 100, 64, 64);
 ```
 
-The complete method signature is:
+The extended image method supports optional cropping arguments.
 
 ```javascript
 draw.image(
@@ -154,25 +154,11 @@ draw.image(
 );
 ```
 
-The dimensions and cropping arguments are optional.
-
-**Native Canvas Methods**
-
-Because `draw` is the Canvas 2D rendering context, standard methods and properties are also available.
-
-For example:
-
-```javascript
-draw.fillStyle = "red";
-draw.fillRect(50, 50, 100, 100);
-
-draw.strokeStyle = "black";
-draw.strokeRect(50, 50, 100, 100);
-```
+Standard Canvas 2D methods and properties are also available through `draw`.
 
 ### `gearWorks`
 
-The `gearWorks` object provides additional functionality specific to Gear Works.
+The `gearWorks` object provides functionality specific to the Gear Works platform.
 
 | Method | Description |
 |---|---|
@@ -180,71 +166,37 @@ The `gearWorks` object provides additional functionality specific to Gear Works.
 | `gearWorks.warn(message)` | Sends a warning to the editor console. |
 | `gearWorks.error(message)` | Reports an error and terminates project execution. |
 | `gearWorks.clear()` | Clears the editor console. |
-| `gearWorks.url(name)` | Retrieves an image or sound asset. |
-| `gearWorks.playSound(name, repeat)` | Plays a sound, optionally looping it. |
-| `gearWorks.morph(...)` | Changes the canvas resolution and optionally its corner radii. |
+| `gearWorks.url(name)` | Retrieves a supplied image or sound asset. |
+| `gearWorks.playSound(name, repeat)` | Plays an audio asset, optionally repeating it. |
+| `gearWorks.morph(...)` | Changes canvas dimensions and corner radii. |
 
-**Logging**
+Example:
 
 ```javascript
 gearWorks.log("Hello, Gear Works!");
 gearWorks.warn("This is a warning.");
-```
 
-**Asset Retrieval**
-
-```javascript
 const player = gearWorks.url("player.png");
-```
 
-The method returns the corresponding image or sound asset.
-
-**Sound Playback**
-
-```javascript
 gearWorks.playSound("music.mp3");
 ```
 
-To loop a sound:
+To loop audio:
 
 ```javascript
 gearWorks.playSound("music.mp3", true);
 ```
 
-**Canvas Configuration**
-
-```javascript
-gearWorks.morph(800);
-```
-
-Changes the canvas resolution to 800 × 800 pixels.
-
-The complete method signature is:
-
-```javascript
-gearWorks.morph(
-    resolution,
-    mainRadius,
-    topRightRadius,
-    bottomLeftRadius,
-    bottomRightRadius
-);
-```
-
-The resolution must be an integer between 1 and 4096.
-
-Corner radii are optional and expressed as percentages.
-
 ### `mouse`
 
-The `mouse` object contains the current mouse position relative to the logical canvas resolution.
+The `mouse` object provides the current mouse position and button state.
 
 ```javascript
 mouse.x
 mouse.y
 ```
 
-Both coordinates are updated as mouse movement is received.
+Coordinates are relative to the logical canvas resolution.
 
 ### `keyboard`
 
@@ -259,14 +211,104 @@ function forever() {
     }
 
     if (keyboard.includes(" ")) {
-        // Space bar is pressed.
+        // Space bar is held.
     }
 }
 ```
 
-Keyboard entries are removed when the corresponding key is released.
+Keyboard state is updated as input events are received. When the browser window loses focus, the input state is cleared.
 
-When the browser window loses focus, the keyboard state is cleared.
+---
+
+## Error Handling
+
+The sandbox includes multiple mechanisms for identifying and reporting project errors.
+
+### Syntax Validation
+
+Before execution, project source code is parsed using Acorn.
+
+If invalid JavaScript is detected, execution is prevented and an error is reported with its location in `main.js`.
+
+For example:
+
+```text
+SyntaxError: Missing initializer in const declaration
+in main.js at line 3, column 11
+```
+
+### Runtime Errors
+
+The execution environment monitors for:
+
+- Uncaught JavaScript exceptions.
+- Unhandled promise rejections.
+- Errors reported through `gearWorks.error()`.
+
+When an error occurs, the worker reports it to the runtime and project execution is stopped.
+
+Errors are reported with source locations whenever available.
+
+### Watchdog Monitoring
+
+The runtime monitors the project worker through periodic heartbeat messages.
+
+If the worker stops responding for 15 seconds, the runtime assumes that the project has become unresponsive.
+
+The worker is then terminated, and an error is reported to the editor.
+
+This is particularly important when project code enters an infinite loop. A worker executing synchronous JavaScript cannot process incoming messages until that execution finishes, but it can still be terminated externally.
+
+---
+
+## Resource and Allocation Protection
+
+The sandbox implements resource protections to reduce the risk of projects exhausting browser resources.
+
+These protections are implemented inside the project execution environment.
+
+### Allocation Budget
+
+Instrumented project allocations are tracked against a maximum allocation budget.
+
+When the budget is exceeded, execution reports an error:
+
+```text
+Project exceeded the maximum allocation budget.
+```
+
+### Memory Allocation Guards
+
+The execution environment includes guards for several native allocation mechanisms, including:
+
+- `ArrayBuffer`
+- `SharedArrayBuffer`
+- Typed arrays
+- `DataView`
+
+Allocation requests are accounted for before the corresponding native constructors are invoked.
+
+### String Allocation Limits
+
+String allocations are subject to length restrictions to prevent excessively large strings from consuming unreasonable amounts of memory.
+
+### Image Allocation Limits
+
+Image resources are tracked against a maximum cumulative pixel budget.
+
+### Canvas Allocation Limits
+
+OffscreenCanvas dimensions and allocations are validated before resizing.
+
+Canvas dimensions are limited to 4096 pixels per side, with a cumulative canvas pixel budget.
+
+### Important Limitations
+
+These mechanisms are resource-protection measures, not a guarantee of complete memory isolation.
+
+Browser-managed resources, implementation-specific allocations, and operations outside the instrumented execution environment may not be accounted for identically.
+
+The sandbox should therefore be considered one layer of a broader defense-in-depth architecture.
 
 ---
 
@@ -281,7 +323,7 @@ Messages contain a message type and, when applicable, additional data.
 | Message | Purpose |
 |---|---|
 | `GW_INIT` | Initializes the sandbox session and provides a session token. |
-| `GW_RUN` | Starts a project using the supplied source code and assets. |
+| `GW_RUN` | Starts a project using its source code and assets. |
 | `GW_STOP` | Stops the currently running project. |
 
 ### Sandbox to Editor
@@ -289,117 +331,186 @@ Messages contain a message type and, when applicable, additional data.
 | Message | Purpose |
 |---|---|
 | `GW_RUNTIME_LOADED` | Announces that the runtime has loaded. |
-| `GW_READY` | Confirms that the sandbox session has been initialized. |
+| `GW_READY` | Confirms successful session initialization. |
 | `GW_STARTED` | Confirms that project execution has started. |
 | `GW_STOPPED` | Confirms that the project has stopped. |
 | `GW_ERROR` | Reports an execution or runtime error. |
 | `GW_CONSOLE` | Sends a console message. |
 | `GW_CLEAR_CONSOLE` | Requests that the editor console be cleared. |
 
-The runtime also uses internal messages to communicate with the project worker.
+### Internal Worker Messages
 
-These include `GW_START`, `GW_INPUT`, `GW_PROJECT_STARTED`, `GW_PROJECT_ERROR`, `GW_HEARTBEAT`, `GW_PLAY_SOUND`, and `GW_CANVAS_STYLE`.
+The runtime and project worker also exchange internal messages, including:
 
-### Session Security
+- `GW_START`
+- `GW_INPUT`
+- `GW_PROJECT_STARTED`
+- `GW_PROJECT_ERROR`
+- `GW_HEARTBEAT`
+- `GW_PLAY_SOUND`
+- `GW_CANVAS_STYLE`
+- `GW_DEBUG`
 
-The runtime validates incoming messages by checking:
+These messages are implementation details of the sandbox and are not intended as a public project API.
+
+### Session Validation
+
+The runtime validates incoming editor messages by checking:
 
 - The message origin.
 - The source window.
-- The session initialization state.
+- Whether the session has been initialized.
 - The session token.
 
-Messages requiring an initialized session must contain the correct session token.
+After initialization, messages must contain the correct session token before they can control project execution.
 
-This prevents unrelated windows and messages from interacting with an initialized sandbox session.
+This helps prevent unrelated windows or messages from interacting with an active sandbox session.
 
 ---
 
-## Error Handling and Execution Monitoring
+## Security Architecture
 
-The sandbox includes several mechanisms for detecting and handling project errors.
+The Gear Works Sandbox is designed to separate user-created project execution from the main Gear Works editor.
 
-### Syntax Validation
+Several mechanisms contribute to this separation.
 
-Before project execution, Acorn parses the project source code.
+### Separate Origin
 
-If a syntax error is detected, execution is prevented and the error is reported with its location in `main.js`.
-
-For example:
+The production sandbox is hosted on:
 
 ```text
-SyntaxError: Missing initializer in const declaration
-in main.js at line 3, column 11
+https://sandbox.gearworks.org
 ```
 
-### Runtime Errors
-
-The worker monitors for:
-
-- Uncaught JavaScript errors.
-- Unhandled promise rejections.
-- Errors reported through `gearWorks.error()`.
-
-When a project fails, the worker reports the error and stops execution.
-
-### Watchdog
-
-The runtime maintains a heartbeat system to monitor the project worker.
-
-The worker periodically sends `GW_HEARTBEAT` messages while executing.
-
-If no heartbeat is received for 15 seconds, the runtime assumes that the project has stopped responding.
-
-The worker is then terminated, and the editor receives an error explaining that the project may contain an infinite loop.
-
-This is particularly important because a worker executing synchronous JavaScript cannot process incoming stop messages until that execution finishes.
-
----
-
-## Security
-
-The sandbox is designed to separate user-created project execution from the main Gear Works editor.
-
-Several mechanisms contribute to this separation:
+The editor and sandbox use separate origins, helping isolate their browser security contexts.
 
 ### Web Workers
 
-Project code executes inside a dedicated Web Worker rather than the main runtime thread.
+Project code executes in a dedicated Web Worker.
 
-This prevents ordinary project execution from directly blocking the sandbox's interface and message handling.
+This keeps ordinary project execution away from the sandbox's main thread, allowing the runtime to continue handling messages, input, monitoring, and termination.
 
 ### OffscreenCanvas
 
-The canvas is transferred to the project worker using `transferControlToOffscreen()`.
+The runtime transfers canvas control to the project worker using `transferControlToOffscreen()`.
 
-This allows the worker to render graphics without requiring the project to execute on the main thread.
+This allows project graphics to be rendered without requiring project code to execute on the runtime's main thread.
 
 ### Content Security Policy
 
-`runtime.html` defines a Content Security Policy that restricts which resources the sandbox can load.
+The sandbox defines a Content Security Policy in `runtime.html`.
 
-The current policy:
+The policy restricts resource access, including:
 
-- Disables resources by default.
-- Restricts scripts and workers to the sandbox's own resources and Blob URLs.
-- Restricts images and media to Blob and data URLs.
-- Disables external network connections through `connect-src`.
-- Disables plugins and embedded objects.
-- Restricts document base URLs and form submissions.
+- Script and worker sources.
+- Image and media sources.
+- External network connections.
+- Embedded objects and plugins.
+- Document base URLs.
+- Form submissions.
+
+### Origin and Session Validation
+
+The runtime checks the editor's origin and source window and requires a valid session token for initialized-session messages.
+
+### Defense in Depth
+
+No individual mechanism guarantees that arbitrary JavaScript is completely safe.
+
+The sandbox combines execution separation, monitoring, termination, allocation controls, origin validation, and content restrictions to reduce the impact of problematic projects.
+
+The security architecture should be understood as a collection of complementary protections rather than a guarantee against every possible browser or resource-exhaustion vulnerability.
+
+---
+
+## Development
+
+The sandbox is a static browser application hosted through GitHub Pages.
+
+### Requirements
+
+- A modern browser with Web Worker support.
+- `OffscreenCanvas` support.
+- A local HTTP development server.
+- The Gear Works editor for complete integration testing.
+
+### Running Locally
+
+Clone the repository:
+
+```bash
+git clone https://github.com/hiruevan/gearworks-sandbox.git
+cd gearworks-sandbox
+```
+
+Start a local HTTP server:
+
+```bash
+python -m http.server 8001
+```
+
+Open:
+
+```text
+http://127.0.0.1:8001/runtime.html
+```
+
+The sandbox expects communication from the configured Gear Works editor origin.
+
+For local integration testing, update the `EDITOR_ORIGIN` constant in `runtime.js` to match the local editor origin.
+
+For example:
+
+```javascript
+const EDITOR_ORIGIN = "http://127.0.0.1:8000";
+```
+
+Restore the production origin before deploying:
+
+```javascript
+const EDITOR_ORIGIN = "https://gearworks.org";
+```
+
+The local editor and sandbox must use matching origin configuration for initialization and communication to succeed.
+
+### Testing
+
+The sandbox should be tested through the Gear Works editor.
+
+Useful tests include:
+
+- Normal project execution.
+- Syntax errors and runtime exceptions.
+- Keyboard and mouse input.
+- Image and audio playback.
+- Infinite loops and unresponsive projects.
+- Excessive object and memory allocations.
+- Oversized strings.
+- Excessive image and canvas allocations.
+- Attempts to interfere with the runtime.
+- Attempts to access restricted browser resources.
+
+Testing should verify not only that errors are detected, but also that the project worker is terminated and the editor remains usable.
 
 ---
 
 ## Deployment
 
-The sandbox is hosted through GitHub Pages and uses a custom domain.
+The sandbox is deployed through GitHub Pages using a custom domain.
 
-The repository contains a `CNAME` file configured for:
+**Production URL:**
 
-```text
-sandbox.gearworks.org
-```
+https://sandbox.gearworks.org
 
-### Repository Structure
+The repository's `CNAME` file configures the custom domain.
+
+Changes to the production runtime should be tested locally before being pushed to the deployment branch.
+
+The editor and sandbox must remain compatible with one another. Changes to the message protocol, session initialization, or project execution interface may require corresponding updates in the main Gear Works repository.
+
+---
+
+## Repository Structure
 
 ```text
 gearworks-sandbox/
@@ -413,23 +524,35 @@ gearworks-sandbox/
 ├── runtime.js
 │
 ├── projectWorker.js
-├── gearworks-library.js
+├── projectExecutor.js
 │
 └── acorn.js
 ```
 
-## Licensing
+---
+
+## Related Projects
+
+The sandbox is part of the larger Gear Works project.
+
+| Project | Description |
+|---|---|
+| [Gear Works](https://gearworks.org) | The educational programming platform. |
+| [Gear Works Editor](https://github.com/hiruevan/gearworks) | The main editor and project management environment. |
+| [Gear Works Sandbox](https://github.com/hiruevan/gearworks-sandbox) | The isolated project execution environment. |
+
+---
+
+## License
 
 The Gear Works Sandbox is distributed under the **Gear Works License, Version 1.2.2**.
 
 Copyright © 2026 Gear Works Team.
 
-See [`LICENSE`](LICENSE) for the complete license terms.
+See [LICENSE](LICENSE) for the complete license terms.
 
 Projects and other original materials created using Gear Works remain the property of their respective creators, subject to the terms of the license.
 
 ---
 
-**Part of the Gear Works Project**
-
-[Gear Works](https://gearworks.org) · [Main Repository](https://github.com/hiruevan/gearworks) · [Sandbox Repository](https://github.com/hiruevan/gearworks-sandbox)
+*Part of the Gear Works Project.*
