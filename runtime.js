@@ -44,15 +44,78 @@ function gw_sendConsole(message, level = "log") {
 }
 
 
+
 /* Audio */
+
+// Resource limits
+const GW_AUDIO_MAX_INSTANCES = 16;
+const GW_AUDIO_MAX_LOOPING = 4;
+const GW_AUDIO_MAX_PROJECT_REQUESTS = 100;
+
+// Token bucket: 30 initial requests, replenished at 20 per second.
+const GW_AUDIO_BUCKET_CAPACITY = 30;
+const GW_AUDIO_REFILL_RATE = 20;
+
+let gw_audioTokens = GW_AUDIO_BUCKET_CAPACITY;
+let gw_audioLastRefill = Date.now();
+
+let gw_audioProjectRequests = 0;
+let gw_audioWarningTime = 0;
+
+function gw_resetAudioLimits() {
+    gw_audioTokens = GW_AUDIO_BUCKET_CAPACITY;
+    gw_audioLastRefill = Date.now();
+    gw_audioProjectRequests = 0;
+    gw_audioWarningTime = 0;
+}
+
+function gw_audioWarning(message) {
+    const now = Date.now();
+
+    // Avoid flooding the console with limit warnings.
+    if (now - gw_audioWarningTime < 2000) {
+        return;
+    }
+
+    gw_audioWarningTime = now;
+    gw_sendConsole(message, "warn");
+}
+
+function gw_consumeAudioToken() {
+    const now = Date.now();
+    const elapsed = Math.max(0, now - gw_audioLastRefill);
+
+    gw_audioTokens = Math.min(
+        GW_AUDIO_BUCKET_CAPACITY,
+        gw_audioTokens + elapsed / 1000 * GW_AUDIO_REFILL_RATE
+    );
+
+    gw_audioLastRefill = now;
+
+    if (gw_audioTokens < 1) {
+        return false;
+    }
+
+    gw_audioTokens--;
+    return true;
+}
 
 function gw_stopAudio() {
     for (const audio of audioInstances) {
         audio.pause();
-        audio.currentTime = 0;
+
+        try {
+            audio.currentTime = 0;
+        } catch (error) {
+            // Ignore media elements that cannot seek.
+        }
+
+        audio.removeAttribute("src");
+        audio.load();
     }
 
     audioInstances.clear();
+    gw_resetAudioLimits();
 }
 
 function gw_playSound(data) {
@@ -71,27 +134,91 @@ function gw_playSound(data) {
         return;
     }
 
-    const audio = new Audio(url);
+    // Limit total accepted requests during this project session.
+    if (gw_audioProjectRequests >= GW_AUDIO_MAX_PROJECT_REQUESTS) {
+        gw_audioWarning(
+            "Audio request limit exceeded. Further playback requests are blocked."
+        );
+        return;
+    }
 
-    audio.loop = data.repeat;
+    // Limit simultaneous playback.
+    if (audioInstances.size >= GW_AUDIO_MAX_INSTANCES) {
+        gw_audioWarning(
+            "Maximum simultaneous audio playback limit reached."
+        );
+        return;
+    }
 
-    audioInstances.add(audio);
+    // Count currently playing looping sounds.
+    if (data.repeat) {
+        let loopingCount = 0;
 
-    audio.addEventListener("ended", function() {
-        audioInstances.delete(audio);
-    });
+        for (const instance of audioInstances) {
+            if (instance.loop) {
+                loopingCount++;
+            }
+        }
 
-    audio.addEventListener("error", function() {
-        audioInstances.delete(audio);
-        gw_sendConsole("Unable to play sound: " + data.name, "error");
-    });
+        if (loopingCount >= GW_AUDIO_MAX_LOOPING) {
+            gw_audioWarning(
+                "Maximum simultaneous looping sound limit reached."
+            );
+            return;
+        }
+    }
 
-    audio.play().catch(function(error) {
+    // Enforce the playback request rate.
+    if (!gw_consumeAudioToken()) {
+        gw_audioWarning(
+            "Audio playback rate limit exceeded."
+        );
+        return;
+    }
+
+    let audio;
+
+    try {
+        audio = new Audio(url);
+        audio.loop = data.repeat;
+
+        audioInstances.add(audio);
+        gw_audioProjectRequests++;
+
+        audio.addEventListener("ended", function() {
+            audioInstances.delete(audio);
+        }, { once: true });
+
+        audio.addEventListener("error", function() {
+            audioInstances.delete(audio);
+
+            gw_sendConsole(
+                "Unable to play sound: " + data.name,
+                "error"
+            );
+        }, { once: true });
+
+        audio.play().catch(function(error) {
+            audioInstances.delete(audio);
+            audio.pause();
+
+            gw_sendConsole(
+                "Audio playback failed: " + error.message,
+                "warn"
+            );
+        });
+
+    } catch (error) {
+        if (audio) {
+            audioInstances.delete(audio);
+            audio.pause();
+        }
+
         gw_sendConsole(
-            "Audio playback failed: " + error.message,
+            "Unable to initialize audio: " + error.message,
             "warn"
         );
-    });
+    }
 }
 
 
@@ -325,7 +452,18 @@ window.addEventListener("keyup", function(event) {
 });
 
 window.addEventListener("pointerdown", function() {
+    gw_sendInput({
+        type: "click",
+        isDown: true
+    }),
     canvas.focus();
+});
+
+window.addEventListener("pointerup", function() {
+    gw_sendInput({
+        type: "click",
+        isDown: false
+    });
 });
 
 window.addEventListener("blur", function() {

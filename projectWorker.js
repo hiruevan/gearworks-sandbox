@@ -1,62 +1,368 @@
 
 /*
- * Gear Works Project Worker
+ * Gear Works Project Supervisor
  *
- * Executes student JavaScript in a dedicated Web Worker.
+ * Trusted worker that manages an isolated project executor.
+ * Never execute student JavaScript in this worker.
  */
 
-importScripts("./acorn.js"); // JS syntax validation
-importScripts("./gearworks-library.js"); // gearworks library
+// ========================================
+// Configuration
+// ========================================
+importScripts("./acorn.js");
 
-var running = false;
-var projectFailed = false;
+const GW_EXECUTOR_URL = "./projectExecutor.js";
 
-var canvas = null;
-var ctx = null;
+const GW_PING_INTERVAL = 1000;
+const GW_PONG_TIMEOUT = 5000;
 
-var imageAssets = new Map();
-var soundAssets = new Map();
+const GW_ALLOCATION_LIMIT = 2_000_000;
 
-var mouse = {
-    x: 0,
-    y: 0
-};
+const GW_MAX_IMAGE_ASSETS = 100;
+const GW_MAX_SOUND_ASSETS = 100;
+const GW_MAX_ASSET_BYTES = 8 * 1024 * 1024;
+const GW_MAX_TOTAL_ASSET_BYTES = 32 * 1024 * 1024;
 
-var keyboard = [];
+// ========================================
+// State
+// ========================================
 
-// Preserve the existing Gear Works project interface.
-var forever = function() {};
+let executor = null;
 
-var draw;
-var gearWorks;
+let apiPort = null;
+let controlPort = null;
 
+let running = false;
+let projectFailed = false;
 
-/* Utilities */
+let pingInterval = null;
 
-function gw_string(value) {
-    if (typeof value === "string") {
-        return value;
+let lastPong = 0;
+let lastHeartbeat = 0;
+
+let frameRequest = null;
+let frameRequestKind = null;
+let frameLoopActive = false;
+let frameInFlight = false;
+
+const GW_FRAME_TIMEOUT_MS = 100;
+let frameExecutionTimeout = null;
+
+const GW_MESSAGE_LIMIT = 200;
+const GW_MESSAGE_WINDOW_MS = 500;
+const GW_MESSAGE_BURST_LIMIT = 500;
+
+let gw_messageTimestamps = [];
+
+// ========================================
+// Runtime messaging
+// ========================================
+
+function gw_checkMessageRate() {
+    const now = Date.now();
+
+    // Remove timestamps outside the rolling window.
+    gw_messageTimestamps = gw_messageTimestamps.filter(
+        timestamp => now - timestamp < GW_MESSAGE_WINDOW_MS
+    );
+
+    // Reject excessive bursts.
+    if (gw_messageTimestamps.length >= GW_MESSAGE_BURST_LIMIT) {
+        return false;
     }
 
-    try {
-        return JSON.stringify(value);
-    } catch (error) {
-        return String(value);
-    }
+    gw_messageTimestamps.push(now);
+
+    // Reject sustained excessive traffic.
+    const recentMessages = gw_messageTimestamps.length;
+
+    return recentMessages <= GW_MESSAGE_LIMIT;
 }
 
 function gw_send(type, data = {}) {
     self.postMessage({
-        type: type,
-        data: data
+        type,
+        data
     });
 }
 
-function gw_log(message, type = "log") {
-    gw_send("GW_CONSOLE", {
-        message: gw_string(message),
-        level: type
+// ========================================
+// Project errors
+// ========================================
+
+function gw_formatProjectError(error) {
+    const name = error?.name || "Error";
+    const message = error?.message || String(error);
+    const stack = String(error?.stack || "");
+
+    const patterns = [
+        /main\.js:(\d+):(\d+)/,
+        /blob:[^\s)]+:(\d+):(\d+)/
+    ];
+
+    for (const pattern of patterns) {
+        const match = stack.match(pattern);
+
+        if (match) {
+            return (
+                name +
+                ": " +
+                message +
+                " in main.js at line " +
+                match[1] +
+                ", column " +
+                match[2]
+            );
+        }
+    }
+
+    return name + ": " + message;
+}
+
+function gw_failProject(error, line = null, column = null) {
+    if (projectFailed) return;
+
+    projectFailed = true;
+    running = false;
+
+    const errorMessage = error instanceof Error
+        ? error.message
+        : String(error);
+
+    const location = Number.isInteger(line)
+        ? ` in main.js at line ${line}, column ${Number.isInteger(column) ? column : 1}`
+        : "";
+
+    gw_send("GW_PROJECT_ERROR", {
+        message: errorMessage + location
     });
+
+    gw_destroyExecutor();
+}
+
+// ========================================
+// Project validation
+// ========================================
+
+const GW_ALLOCATION_HELPER =
+    "__GW_INTERNAL_ALLOCATION_CHARGE_7F3A91__";
+
+function gw_getAllocationCost(node) {
+    // Every allocation has a minimum cost of one unit.
+    let cost = 1;
+
+    if (node.type === "ArrayExpression") {
+        // Account for the array and its element slots.
+        cost += node.elements.length;
+    }
+
+    if (
+        (node.type === "NewExpression" ||
+         node.type === "CallExpression") &&
+        node.callee &&
+        node.callee.type === "Identifier" &&
+        node.callee.name === "Array"
+    ) {
+        const argument = node.arguments[0];
+
+        // Account for statically sized Array allocations.
+        if (
+            node.arguments.length === 1 &&
+            argument &&
+            argument.type === "Literal" &&
+            typeof argument.value === "number" &&
+            Number.isSafeInteger(argument.value) &&
+            argument.value >= 0
+        ) {
+            cost += argument.value;
+        }
+    }
+
+    return cost;
+}
+
+function gw_instrumentProject(source) {
+    if (typeof source !== "string") {
+        throw new TypeError("Project source must be a string.");
+    }
+
+    const ast = acorn.parse(source, {
+        ecmaVersion: "latest",
+        sourceType: "script",
+        locations: true
+    });
+
+    const edits = [];
+
+    function visit(node) {
+        if (!node || typeof node.type !== "string") {
+            return;
+        }
+
+        // Reserve the internal helper name. This prevents project code
+        // from shadowing the identifier inserted by instrumentation.
+        if (
+            node.type === "Identifier" &&
+            node.name === GW_ALLOCATION_HELPER
+        ) {
+            throw new SyntaxError(
+                "Project uses a reserved internal identifier."
+            );
+        }
+
+        if (
+            node.type === "ObjectExpression" ||
+            node.type === "ArrayExpression" ||
+            node.type === "NewExpression" ||
+            (
+                node.type === "CallExpression" &&
+                node.callee &&
+                node.callee.type === "Identifier" &&
+                node.callee.name === "Array"
+            )
+        ) {
+            const cost = gw_getAllocationCost(node);
+
+            edits.push({
+                position: node.start,
+                kind: "prefix",
+                text: `(${GW_ALLOCATION_HELPER}(${cost}),`
+            });
+
+            edits.push({
+                position: node.end,
+                kind: "suffix",
+                text: ")"
+            });
+        }
+
+        // Walk the node's children recursively.
+        for (const key of Object.keys(node)) {
+            if (
+                key === "start" ||
+                key === "end" ||
+                key === "loc" ||
+                key === "range"
+            ) {
+                continue;
+            }
+
+            const value = node[key];
+
+            if (Array.isArray(value)) {
+                for (const child of value) {
+                    if (child && typeof child.type === "string") {
+                        visit(child);
+                    }
+                }
+            } else if (value && typeof value.type === "string") {
+                visit(value);
+            }
+        }
+    }
+
+    visit(ast);
+
+    // Apply edits from right to left so earlier source positions
+    // remain unchanged. At equal positions, apply prefixes first.
+    edits.sort((a, b) => {
+        if (a.position !== b.position) {
+            return b.position - a.position;
+        }
+
+        if (a.kind === b.kind) {
+            return 0;
+        }
+
+        return a.kind === "prefix" ? -1 : 1;
+    });
+
+    let instrumented = source;
+
+    for (const edit of edits) {
+        instrumented =
+            instrumented.slice(0, edit.position) +
+            edit.text +
+            instrumented.slice(edit.position);
+    }
+
+    return instrumented;
+}
+
+function gw_validateAssets(assets) {
+    if (!assets || typeof assets !== "object") {
+        throw new Error("Invalid project assets.");
+    }
+
+    const images = Array.isArray(assets.images)
+        ? assets.images
+        : [];
+
+    const sounds = Array.isArray(assets.sounds)
+        ? assets.sounds
+        : [];
+
+    if (images.length > GW_MAX_IMAGE_ASSETS) {
+        throw new Error("Project exceeds the image asset limit.");
+    }
+
+    if (sounds.length > GW_MAX_SOUND_ASSETS) {
+        throw new Error("Project exceeds the sound asset limit.");
+    }
+
+    let totalBytes = 0;
+
+    function validateAsset(asset, type) {
+        if (
+            !asset ||
+            typeof asset.name !== "string" ||
+            typeof asset.url !== "string"
+        ) {
+            throw new Error("Invalid " + type + " asset.");
+        }
+
+        // Data URLs are base64 encoded. Estimate their decoded size.
+        const match = asset.url.match(
+            /^data:[^,]*;base64,([A-Za-z0-9+/]*={0,2})$/
+        );
+
+        if (!match) {
+            throw new Error(
+                "Unsupported data format in " + type +
+                " asset: " + asset.name
+            );
+        }
+
+        const base64 = match[1];
+
+        const bytes =
+            Math.floor(base64.length * 3 / 4) -
+            (base64.endsWith("==") ? 2 :
+             base64.endsWith("=") ? 1 : 0);
+
+        if (bytes > GW_MAX_ASSET_BYTES) {
+            throw new Error(
+                type + " asset exceeds the individual size limit: " +
+                asset.name
+            );
+        }
+
+        totalBytes += bytes;
+
+        if (totalBytes > GW_MAX_TOTAL_ASSET_BYTES) {
+            throw new Error(
+                "Project exceeds the total asset size limit."
+            );
+        }
+    }
+
+    for (const asset of images) {
+        validateAsset(asset, "Image");
+    }
+
+    for (const asset of sounds) {
+        validateAsset(asset, "Sound");
+    }
 }
 
 function gw_validateProject(source) {
@@ -83,219 +389,485 @@ function gw_validateProject(source) {
     }
 }
 
-function gw_formatProjectError(error) {
-    const name = error?.name || "Error";
-    const message = error?.message || String(error);
+// ========================================
+// Executor cleanup
+// ========================================
 
-    const stack = String(error?.stack || "");
-
-    // Look for the project source location.
-    const patterns = [
-        /main\.js:(\d+):(\d+)/,
-        /blob:[^\s)]+:(\d+):(\d+)/
-    ];
-
-    for (const pattern of patterns) {
-        const match = stack.match(pattern);
-
-        if (match) {
-            return (
-                name +
-                ": " +
-                message + 
-                " in main.js at line " +
-                match[1] + 
-                ", column " + 
-                match[2]
-            );
-        }
+function gw_clearSupervisorTimers() {
+    if (pingInterval !== null) {
+        clearInterval(pingInterval);
+        pingInterval = null;
     }
 
-    return name + ": " + message;
-}
-
-function gw_failProject(error) {
-    if (projectFailed) return;
-
-    projectFailed = true;
-    running = false;
-
-    gw_send("GW_PROJECT_ERROR", {
-        message: gw_formatProjectError(error)
-    });
-}
-
-function gw_error(message) {
-    const error = message instanceof Error
-        ? message
-        : new Error(gw_string(message));
-
-    gw_failProject(error);
-
-    throw error;
-}
-
-function gw_dataURLToBlob(dataURL) {
-    const parts = dataURL.split(",");
-
-    if (parts.length !== 2) {
-        throw new Error("Invalid asset data URL.");
-    }
-
-    const header = parts[0];
-    const encoded = parts[1];
-
-    const mimeMatch = header.match(/^data:([^;]+);base64$/);
-
-    if (!mimeMatch) {
-        throw new Error("Unsupported asset encoding.");
-    }
-
-    const binary = atob(encoded);
-    const bytes = new Uint8Array(binary.length);
-
-    for (let i = 0; i < binary.length; i++) {
-        bytes[i] = binary.charCodeAt(i);
-    }
-
-    return new Blob([bytes], {
-        type: mimeMatch[1]
-    });
-}
-
-
-/* Asset loading */
-
-async function gw_loadAssets(assets) {
-    imageAssets.clear();
-    soundAssets.clear();
-
-    for (const asset of assets.images || []) {
+    if (frameRequest !== null) {
         if (
-            !asset ||
-            typeof asset.name !== "string" ||
-            typeof asset.url !== "string"
+            frameRequestKind === "raf" &&
+            typeof self.cancelAnimationFrame === "function"
         ) {
-            continue;
+            self.cancelAnimationFrame(frameRequest);
+        } else {
+            clearTimeout(frameRequest);
         }
 
-        const blob = gw_dataURLToBlob(asset.url);
-        const bitmap = await createImageBitmap(blob);
-
-        imageAssets.set(asset.name, bitmap);
+        frameRequest = null;
+        frameRequestKind = null;
     }
 
-    for (const asset of assets.sounds || []) {
-        if (
-            !asset ||
-            typeof asset.name !== "string" ||
-            typeof asset.url !== "string"
-        ) {
-            continue;
-        }
+    if (frameExecutionTimeout !== null) {
+        clearTimeout(frameExecutionTimeout);
+        frameExecutionTimeout = null;
+    }
 
-        soundAssets.set(asset.name, asset.url);
+    frameLoopActive = false;
+    frameInFlight = false;
+}
+
+function gw_destroyExecutor() {
+    gw_clearSupervisorTimers();
+
+    if (apiPort) {
+        apiPort.close();
+        apiPort = null;
+    }
+
+    if (controlPort) {
+        controlPort.close();
+        controlPort = null;
+    }
+
+    if (executor) {
+        executor.terminate();
+        executor = null;
     }
 }
 
-/* Project execution */
+// ========================================
+// Executor communication
+// ========================================
 
-function gw_startLoop() {
-    let lastHeartbeat = 0;
+function gw_handleExecutorMessage(message) {
+    if (!message || typeof message.type !== "string") {
+        return;
+    }
 
-    function frame(now) {
-        if (!running) return;
+    if (!gw_checkMessageRate()) {
+        gw_failProject(
+            new Error(
+                "The project sent too many messages. " +
+                "It has been stopped to protect Gear Works."
+            )
+        );
+        return;
+    }
 
-        try {
-            forever();
-        } catch (error) {
-            running = false;
+    const data = message.data;
 
-            gw_send("GW_PROJECT_ERROR", {
-                message: error && error.stack
-                    ? error.stack
-                    : String(error)
+    switch (message.type) {
+        case "GW_CONSOLE":
+            if (
+                !data ||
+                typeof data.message !== "string" ||
+                data.message.length > 16384 ||
+                !["log", "warn", "error"].includes(data.level)
+            ) {
+                return;
+            }
+
+            gw_send("GW_CONSOLE", {
+                message: data.message,
+                level: data.level
             });
+            break;
+
+        case "GW_CLEAR_CONSOLE":
+            gw_send("GW_CLEAR_CONSOLE");
+            break;
+
+        case "GW_PLAY_SOUND":
+            if (
+                !data ||
+                typeof data.name !== "string" ||
+                typeof data.repeat !== "boolean"
+            ) {
+                return;
+            }
+
+            gw_send("GW_PLAY_SOUND", data);
+            break;
+
+        case "GW_CANVAS_STYLE":
+            if (
+                !data ||
+                !Number.isInteger(data.width) ||
+                !Number.isInteger(data.height) ||
+                data.width < 1 ||
+                data.width > 4096 ||
+                data.height < 1 ||
+                data.height > 4096
+            ) {
+                return;
+            }
+
+            gw_send("GW_CANVAS_STYLE", data);
+            break;
+
+        case "GW_PROJECT_STARTED":
+            gw_startFrameLoop();
+            gw_send("GW_PROJECT_STARTED");
+            break;
+
+        case "GW_PROJECT_ERROR":
+            gw_failProject(
+                new Error(
+                    data && typeof data.message === "string"
+                        ? data.message
+                        : "Unknown project error."
+                ),
+                data && Number.isInteger(data.line)
+                    ? data.line
+                    : null,
+                data && Number.isInteger(data.column)
+                    ? data.column
+                    : null
+            );
+            break;
+
+        case "GW_FRAME_DONE":
+            if (frameInFlight) {
+                frameInFlight = false;
+
+                if (frameExecutionTimeout !== null) {
+                    clearTimeout(frameExecutionTimeout);
+                    frameExecutionTimeout = null;
+                }
+            }
+            break;
+
+        // Ignore executor-generated heartbeats.
+        // Only supervisor-generated heartbeats are trusted.
+        case "GW_HEARTBEAT":
+            break;
+    }
+}
+
+// ========================================
+// Executor health monitoring
+// ========================================
+
+function gw_startMonitoring() {
+    lastPong = Date.now();
+    lastHeartbeat = 0;
+
+    pingInterval = setInterval(function () {
+        if (!running || projectFailed) return;
+
+        const now = Date.now();
+
+        if (now - lastPong > GW_PONG_TIMEOUT) {
+            gw_failProject(
+                new Error(
+                    "The project stopped responding. " +
+                    "It may contain an infinite loop."
+                )
+            );
 
             return;
         }
 
+        if (controlPort) {
+            try {
+                controlPort.postMessage({
+                    type: "GW_PING"
+                });
+            } catch (error) {
+                gw_failProject(
+                    new Error(
+                        "Unable to communicate with project executor."
+                    )
+                );
+
+                return;
+            }
+        }
+
+        // Report responsiveness to runtime.js.
         if (now - lastHeartbeat >= 1000) {
             lastHeartbeat = now;
             gw_send("GW_HEARTBEAT");
         }
-
-        if (running) {
-            requestAnimationFrame(frame);
-        }
-    }
-
-    requestAnimationFrame(frame);
+    }, GW_PING_INTERVAL);
 }
 
-async function gw_startProject(data) {
-    if (running) {
+// ========================================
+// Frame scheduling
+// ========================================
+
+function gw_scheduleFrame() {
+    if (!running || projectFailed || !frameLoopActive) {
         return;
     }
 
+    if (typeof self.requestAnimationFrame === "function") {
+        try {
+            frameRequestKind = "raf";
+            frameRequest = self.requestAnimationFrame(
+                gw_handleAnimationFrame
+            );
+            return;
+        } catch (error) {
+            // Fall back to a timer if native scheduling is unavailable.
+        }
+    }
+
+    frameRequestKind = "timeout";
+    frameRequest = setTimeout(
+        gw_handleAnimationFrame,
+        1000 / 60
+    );
+}
+
+function gw_handleAnimationFrame() {
+    frameRequest = null;
+    frameRequestKind = null;
+
+    if (!running || projectFailed || !frameLoopActive) {
+        return;
+    }
+
+    if (!frameInFlight && apiPort) {
+        frameInFlight = true;
+
+        // Start the deadline before sending the frame.
+        frameExecutionTimeout = setTimeout(() => {
+            frameExecutionTimeout = null;
+
+            if (!running || projectFailed || !frameInFlight) {
+                return;
+            }
+
+            gw_failProject(
+                new Error(
+                    "Project exceeded the maximum frame execution time (" +
+                    GW_FRAME_TIMEOUT_MS +
+                    " ms)."
+                )
+            );
+        }, GW_FRAME_TIMEOUT_MS);
+
+        try {
+            apiPort.postMessage({
+                type: "GW_FRAME"
+            });
+        } catch (error) {
+            frameInFlight = false;
+
+            if (frameExecutionTimeout !== null) {
+                clearTimeout(frameExecutionTimeout);
+                frameExecutionTimeout = null;
+            }
+
+            gw_failProject(
+                new Error("Unable to send frame to project executor.")
+            );
+
+            return;
+        }
+    }
+
+    gw_scheduleFrame();
+}
+
+function gw_startFrameLoop() {
+    frameLoopActive = true;
+    frameInFlight = false;
+
+    gw_scheduleFrame();
+}
+
+// ========================================
+// Start executor
+// ========================================
+
+async function gw_startProject(data) {
+    if (running || executor) {
+        gw_stopProject();
+    }
+
+    gw_messageTimestamps = [];
     projectFailed = false;
 
     if (
         !data ||
         typeof data.source !== "string" ||
-        !data.canvas
+        !data.canvas ||
+        !data.assets
     ) {
         throw new Error("Invalid project initialization.");
     }
 
-    canvas = data.canvas;
+    /* Validate before creating the executor. */
 
-    gw_initializeDrawing();
-    gw_initializeGearWorks();
+    // Allocation validation
+    let instrumentedSource;
+    try {
+        instrumentedSource = gw_instrumentProject(data.source);
+    } catch (error) {
+        gw_failProject(error);
+        return;
+    }
 
-    await gw_loadAssets(data.assets || {});
-
-    /*
-     * The project code is imported as a classic script.
-     * This allows normal global declarations such as:
-     *
-     * function forever() { ... }
-     *
-     * It also avoids eval() and Function().
-     */
+    // Syntax validation
     const syntaxError = gw_validateProject(data.source);
-
     if (syntaxError) {
         gw_failProject(new Error(syntaxError));
         return;
     }
 
-    const projectBlob = new Blob(
-        [
-            data.source,
-            "\n//# sourceURL=main.js"
-        ],
-        { type: "text/javascript" }
-    );
-    const projectURL = URL.createObjectURL(projectBlob);
-
+    // Asset validation
     try {
-        importScripts(projectURL);
-    } finally {
-        URL.revokeObjectURL(projectURL);
+        gw_validateAssets(data.assets);
+    } catch (error) {
+        gw_failProject(error);
     }
+
+    /* Create the isolated project worker. */
+    const executorResponse = await fetch(GW_EXECUTOR_URL);
+    if (!executorResponse.ok) {
+        throw new Error("Unable to load project executor.");
+    }
+
+    const executorSource = await executorResponse.text();
+    const executorBlob = new Blob(
+        [
+            "/* Gear Works isolated project executor */\n",
+            executorSource
+        ],
+        {
+            type: "text/javascript"
+        }
+    );
+
+    const executorURL = URL.createObjectURL(executorBlob);
+    executor = new Worker(executorURL);
+    URL.revokeObjectURL(executorURL);
+
+    executor.onerror = function (event) {
+        event.preventDefault();
+
+        gw_failProject(
+            new Error(
+                event.message || "Project executor failed."
+            )
+        );
+    };
+
+    executor.onmessageerror = function () {
+        gw_failProject(
+            new Error(
+                "Unable to receive executor initialization message."
+            )
+        );
+    };
+
+    // Create independent communication channels.
+    const apiChannel = new MessageChannel();
+    const controlChannel = new MessageChannel();
+
+    apiPort = apiChannel.port1;
+    controlPort = controlChannel.port1;
+
+    // API channel: project output and supervisor input.
+    apiPort.addEventListener("message", function (event) {
+        gw_handleExecutorMessage(event.data);
+    });
+
+    apiPort.addEventListener("messageerror", function () {
+        gw_failProject(
+            new Error("Invalid executor API message.")
+        );
+    });
+
+    apiPort.start();
+
+    // Control channel: private supervisor health checks.
+    controlPort.addEventListener("message", function (event) {
+        const message = event.data;
+
+        if (
+            message &&
+            message.type === "GW_PONG"
+        ) {
+            lastPong = Date.now();
+        }
+    });
+
+    controlPort.addEventListener("messageerror", function () {
+        gw_failProject(
+            new Error("Invalid executor control message.")
+        );
+    });
+
+    controlPort.start();
 
     running = true;
 
-    gw_send("GW_PROJECT_STARTED");
+    // Transfer the canvas and private communication ports.
+    executor.postMessage(
+        {
+            type: "GW_EXECUTOR_INIT",
+            data: {
+                source: instrumentedSource,
+                assets: data.assets,
+                canvas: data.canvas
+            }
+        },
+        [
+            data.canvas,
+            apiChannel.port2,
+            controlChannel.port2
+        ]
+    );
 
-    gw_startLoop();
+    gw_startMonitoring();
 }
 
+// ========================================
+// Input forwarding
+// ========================================
 
-/* Worker message handling */
+function gw_sendInput(data) {
+    if (!running || !apiPort || projectFailed) {
+        return;
+    }
 
-self.onmessage = async function(event) {
+    try {
+        apiPort.postMessage({
+            type: "GW_INPUT",
+            data
+        });
+    } catch (error) {
+        gw_failProject(
+            new Error("Unable to send project input.")
+        );
+    }
+}
+
+// ========================================
+// Stop project
+// ========================================
+
+function gw_stopProject() {
+    running = false;
+    projectFailed = false;
+
+    gw_destroyExecutor();
+}
+
+// ========================================
+// Runtime messages
+// ========================================
+
+self.addEventListener("message", async function (event) {
     const message = event.data;
 
     if (!message || typeof message.type !== "string") {
@@ -313,23 +885,29 @@ self.onmessage = async function(event) {
     }
 
     if (message.type === "GW_INPUT") {
-        if (!projectFailed && running) {
-            gw_updateInput(message.data);
-        }
+        gw_sendInput(message.data);
+        return;
     }
-};
 
-/* Global error handling */
+    if (message.type === "GW_STOP") {
+        gw_stopProject();
+    }
+});
 
-self.addEventListener("error", function(event) {
+// ========================================
+// Supervisor error handling
+// ========================================
+
+self.addEventListener("error", function (event) {
     event.preventDefault();
 
     gw_failProject(
-        event.error || new Error(event.message || "Unknown error.")
+        event.error ||
+        new Error(event.message || "Supervisor error.")
     );
 });
 
-self.addEventListener("unhandledrejection", function(event) {
+self.addEventListener("unhandledrejection", function (event) {
     event.preventDefault();
 
     gw_failProject(
