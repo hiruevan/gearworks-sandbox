@@ -2,8 +2,8 @@
  * Gear Works Sandbox Runtime
  */
 
-//const EDITOR_ORIGIN = "https://gearworks.org";
-const EDITOR_ORIGIN = "http://127.0.0.1:8000";
+const EDITOR_ORIGIN = "https://gearworks.org";
+//const EDITOR_ORIGIN = "http://127.0.0.1:8000";
 
 const canvas = document.getElementById("cvs");
 
