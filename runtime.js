@@ -1,10 +1,9 @@
-
 /*
  * Gear Works Sandbox Runtime
  */
 
-const EDITOR_ORIGIN = "https://gearworks.org";
-//const EDITOR_ORIGIN = "http://127.0.0.1:8000";
+//const EDITOR_ORIGIN = "https://gearworks.org";
+const EDITOR_ORIGIN = "http://127.0.0.1:8000";
 
 const canvas = document.getElementById("cvs");
 
@@ -19,6 +18,10 @@ let lastHeartbeat = 0;
 
 let logicalWidth = 800;
 let logicalHeight = 800;
+
+// Identifies the current startup attempt.
+// Incrementing this cancels any pending asynchronous startup.
+let startupGeneration = 0;
 
 /* Messaging */
 
@@ -50,9 +53,110 @@ function gw_playSound(data) {
     });
 }
 
+/* Image decoding */
+
+async function gw_decodeSvgAssets(assets) {
+    const decodedImages = [];
+
+    if (!assets || !Array.isArray(assets.images)) {
+        return decodedImages;
+    }
+
+    try {
+        for (const asset of assets.images) {
+            if (
+                !asset ||
+                typeof asset.name !== "string" ||
+                typeof asset.url !== "string" ||
+                !asset.name.toLowerCase().endsWith(".svg")
+            ) {
+                continue;
+            }
+
+            const image = new Image();
+
+            await new Promise((resolve, reject) => {
+                image.onload = resolve;
+
+                image.onerror = () => reject(
+                    new Error(
+                        `Failed to decode SVG image '${asset.name}'.`
+                    )
+                );
+
+                image.src = asset.url;
+            });
+
+            const width = image.naturalWidth;
+            const height = image.naturalHeight;
+
+            if (
+                !Number.isSafeInteger(width) ||
+                !Number.isSafeInteger(height) ||
+                width <= 0 ||
+                height <= 0
+            ) {
+                throw new Error(
+                    `SVG '${asset.name}' has invalid dimensions.`
+                );
+            }
+
+            if (width * height > 16777216) {
+                throw new Error(
+                    `SVG '${asset.name}' exceeds the maximum image pixel budget.`
+                );
+            }
+
+            const bitmap = await createImageBitmap(image);
+
+            if (
+                !Number.isSafeInteger(bitmap.width) ||
+                !Number.isSafeInteger(bitmap.height) ||
+                bitmap.width <= 0 ||
+                bitmap.height <= 0 ||
+                bitmap.width * bitmap.height > 16777216
+            ) {
+                bitmap.close();
+
+                throw new Error(
+                    `SVG '${asset.name}' produced invalid image dimensions.`
+                );
+            }
+
+            decodedImages.push({
+                name: asset.name,
+                bitmap: bitmap
+            });
+        }
+
+        return decodedImages;
+
+    } catch (error) {
+        gw_closeDecodedImages(decodedImages);
+        throw error;
+    }
+}
+
+function gw_closeDecodedImages(decodedImages) {
+    if (!Array.isArray(decodedImages)) return;
+
+    for (const item of decodedImages) {
+        if (item && item.bitmap) {
+            try {
+                item.bitmap.close();
+            } catch (_) {
+                // The bitmap may already have been transferred.
+            }
+        }
+    }
+}
+
 /* Project lifecycle */
 
 function gw_stopWorker(sendStopped = true) {
+    // Cancel any pending asynchronous startup.
+    startupGeneration++;
+
     projectRunning = false;
 
     if (watchdog !== null) {
@@ -70,7 +174,7 @@ function gw_stopWorker(sendStopped = true) {
     }
 }
 
-function gw_startWorker(data) {
+async function gw_startWorker(data) {
     if (
         !data ||
         typeof data.source !== "string" ||
@@ -82,7 +186,10 @@ function gw_startWorker(data) {
         return;
     }
 
+    // Stop the previous project and cancel previous startup attempts.
     gw_stopWorker(false);
+
+    const generation = startupGeneration;
 
     if (typeof canvas.transferControlToOffscreen !== "function") {
         gw_send("GW_ERROR", {
@@ -91,7 +198,18 @@ function gw_startWorker(data) {
         return;
     }
 
+    let decodedImages = [];
+
     try {
+        // Decode SVG assets in the runtime window.
+        decodedImages = await gw_decodeSvgAssets(data.assets);
+
+        // A newer run or stop request may have happened while decoding.
+        if (generation !== startupGeneration) {
+            gw_closeDecodedImages(decodedImages);
+            return;
+        }
+
         const offscreen = canvas.transferControlToOffscreen();
 
         projectWorker = new Worker("./projectWorker.js");
@@ -119,14 +237,20 @@ function gw_startWorker(data) {
         projectRunning = true;
         lastHeartbeat = Date.now();
 
+        const transferList = [
+            offscreen,
+            ...decodedImages.map(item => item.bitmap)
+        ];
+
         projectWorker.postMessage({
             type: "GW_START",
             data: {
                 source: data.source,
                 assets: data.assets,
-                canvas: offscreen
+                canvas: offscreen,
+                decodedImages: decodedImages
             }
-        }, [offscreen]);
+        }, transferList);
 
         /*
          * A Worker can be terminated even if it is stuck executing
@@ -148,6 +272,8 @@ function gw_startWorker(data) {
         }, 1000);
 
     } catch (error) {
+        gw_closeDecodedImages(decodedImages);
+
         gw_send("GW_ERROR", {
             message: error.message || String(error)
         });
@@ -155,7 +281,6 @@ function gw_startWorker(data) {
         gw_stopWorker(false);
     }
 }
-
 
 /* Worker messages */
 
@@ -227,7 +352,6 @@ function gw_handleWorkerMessage(message) {
             break;
     }
 }
-
 
 /* Input */
 
@@ -301,7 +425,6 @@ window.addEventListener("blur", function() {
     });
 });
 
-
 /* Parent communication */
 
 window.addEventListener("message", function(event) {
@@ -347,7 +470,6 @@ window.addEventListener("message", function(event) {
         gw_stopWorker();
     }
 });
-
 
 /* Announce runtime availability */
 

@@ -54,6 +54,8 @@ const GW_MESSAGE_BURST_LIMIT = 500;
 
 let gw_messageTimestamps = [];
 
+let pendingDecodedImages = [];
+
 // ========================================
 // Runtime messaging
 // ========================================
@@ -137,6 +139,7 @@ function gw_failProject(error, line = null, column = null) {
         message: errorMessage + location
     });
 
+    gw_closePendingDecodedImages();
     gw_destroyExecutor();
 }
 
@@ -365,6 +368,66 @@ function gw_validateAssets(assets) {
     }
 }
 
+function gw_validateDecodedImages(assets, decodedImages) {
+    if (!Array.isArray(decodedImages)) {
+        throw new Error("Invalid decoded image collection.");
+    }
+
+    const svgAssets = (assets.images || []).filter(
+        asset =>
+            asset &&
+            typeof asset.name === "string" &&
+            asset.name.toLowerCase().endsWith(".svg")
+    );
+
+    if (decodedImages.length !== svgAssets.length) {
+        throw new Error("SVG decoding results do not match project assets.");
+    }
+
+    const decodedNames = new Set();
+
+    for (const item of decodedImages) {
+        if (
+            !item ||
+            typeof item.name !== "string" ||
+            !item.bitmap ||
+            typeof item.bitmap.close !== "function"
+        ) {
+            throw new Error("Invalid decoded SVG image.");
+        }
+
+        if (decodedNames.has(item.name)) {
+            throw new Error("Duplicate decoded SVG image: " + item.name);
+        }
+
+        decodedNames.add(item.name);
+
+        const assetExists = svgAssets.some(
+            asset => asset.name === item.name
+        );
+
+        if (!assetExists) {
+            throw new Error("Unexpected decoded SVG image: " + item.name);
+        }
+
+        const bitmap = item.bitmap;
+
+        if (
+            !Number.isSafeInteger(bitmap.width) ||
+            !Number.isSafeInteger(bitmap.height) ||
+            bitmap.width <= 0 ||
+            bitmap.height <= 0 ||
+            bitmap.width > 4096 ||
+            bitmap.height > 4096 ||
+            bitmap.width * bitmap.height > 16_777_216
+        ) {
+            throw new Error(
+                "Decoded SVG exceeds image dimension limits: " + item.name
+            );
+        }
+    }
+}
+
 function gw_validateProject(source) {
     try {
         acorn.parse(source, {
@@ -420,6 +483,20 @@ function gw_clearSupervisorTimers() {
 
     frameLoopActive = false;
     frameInFlight = false;
+}
+
+function gw_closePendingDecodedImages() {
+    for (const item of pendingDecodedImages) {
+        if (item && item.bitmap) {
+            try {
+                item.bitmap.close();
+            } catch (_) {
+                // Ignore already-closed or detached bitmaps.
+            }
+        }
+    }
+
+    pendingDecodedImages = [];
 }
 
 function gw_destroyExecutor() {
@@ -705,10 +782,15 @@ async function gw_startProject(data) {
         throw new Error("Invalid project initialization.");
     }
 
+    // Take ownership of the transferred SVG bitmaps.
+    pendingDecodedImages = Array.isArray(data.decodedImages)
+        ? data.decodedImages
+        : [];
+
     /* Validate before creating the executor. */
 
-    // Allocation validation
     let instrumentedSource;
+
     try {
         instrumentedSource = gw_instrumentProject(data.source);
     } catch (error) {
@@ -716,27 +798,40 @@ async function gw_startProject(data) {
         return;
     }
 
-    // Syntax validation
     const syntaxError = gw_validateProject(data.source);
+
     if (syntaxError) {
         gw_failProject(new Error(syntaxError));
         return;
     }
 
-    // Asset validation
     try {
         gw_validateAssets(data.assets);
     } catch (error) {
         gw_failProject(error);
+        return;
+    }
+
+    try {
+        gw_validateDecodedImages(
+            data.assets,
+            pendingDecodedImages
+        );
+    } catch (error) {
+        gw_failProject(error);
+        return;
     }
 
     /* Create the isolated project worker. */
+
     const executorResponse = await fetch(GW_EXECUTOR_URL);
+
     if (!executorResponse.ok) {
         throw new Error("Unable to load project executor.");
     }
 
     const executorSource = await executorResponse.text();
+
     const executorBlob = new Blob(
         [
             "/* Gear Works isolated project executor */\n",
@@ -748,10 +843,14 @@ async function gw_startProject(data) {
     );
 
     const executorURL = URL.createObjectURL(executorBlob);
-    executor = new Worker(executorURL);
-    URL.revokeObjectURL(executorURL);
 
-    executor.onerror = function (event) {
+    try {
+        executor = new Worker(executorURL);
+    } finally {
+        URL.revokeObjectURL(executorURL);
+    }
+
+    executor.onerror = function(event) {
         event.preventDefault();
 
         gw_failProject(
@@ -761,7 +860,7 @@ async function gw_startProject(data) {
         );
     };
 
-    executor.onmessageerror = function () {
+    executor.onmessageerror = function() {
         gw_failProject(
             new Error(
                 "Unable to receive executor initialization message."
@@ -776,12 +875,12 @@ async function gw_startProject(data) {
     apiPort = apiChannel.port1;
     controlPort = controlChannel.port1;
 
-    // API channel: project output and supervisor input.
-    apiPort.addEventListener("message", function (event) {
+    // API channel.
+    apiPort.addEventListener("message", function(event) {
         gw_handleExecutorMessage(event.data);
     });
 
-    apiPort.addEventListener("messageerror", function () {
+    apiPort.addEventListener("messageerror", function() {
         gw_failProject(
             new Error("Invalid executor API message.")
         );
@@ -789,19 +888,16 @@ async function gw_startProject(data) {
 
     apiPort.start();
 
-    // Control channel: private supervisor health checks.
-    controlPort.addEventListener("message", function (event) {
+    // Private control channel.
+    controlPort.addEventListener("message", function(event) {
         const message = event.data;
 
-        if (
-            message &&
-            message.type === "GW_PONG"
-        ) {
+        if (message && message.type === "GW_PONG") {
             lastPong = Date.now();
         }
     });
 
-    controlPort.addEventListener("messageerror", function () {
+    controlPort.addEventListener("messageerror", function() {
         gw_failProject(
             new Error("Invalid executor control message.")
         );
@@ -811,22 +907,31 @@ async function gw_startProject(data) {
 
     running = true;
 
-    // Transfer the canvas and private communication ports.
+    const decodedImages = pendingDecodedImages;
+
+    const transferList = [
+        data.canvas,
+        apiChannel.port2,
+        controlChannel.port2,
+        ...decodedImages.map(item => item.bitmap)
+    ];
+
     executor.postMessage(
         {
             type: "GW_EXECUTOR_INIT",
             data: {
                 source: instrumentedSource,
                 assets: data.assets,
+                decodedImages: decodedImages,
                 canvas: data.canvas
             }
         },
-        [
-            data.canvas,
-            apiChannel.port2,
-            controlChannel.port2
-        ]
+        transferList
     );
+
+    // Ownership has now moved to the executor.
+    // Do not close these bitmaps in the supervisor.
+    pendingDecodedImages = [];
 
     gw_startMonitoring();
 }
@@ -860,6 +965,7 @@ function gw_stopProject() {
     running = false;
     projectFailed = false;
 
+    gw_closePendingDecodedImages();
     gw_destroyExecutor();
 }
 

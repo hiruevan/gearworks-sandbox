@@ -519,8 +519,7 @@
         });
     }
 
-    
-    async function loadAssets(assets) {
+    async function loadAssets(assets, decodedImages = []) {
         // Release previously loaded bitmap resources.
         for (const bitmap of imageAssets.values()) {
             if (bitmap && typeof bitmap.close === "function") {
@@ -533,6 +532,66 @@
 
         if (!assets || typeof assets !== "object") {
             return;
+        }
+
+        if (!Array.isArray(decodedImages)) {
+            throw new Error("Invalid decoded image collection.");
+        }
+
+        // ----------------------------------------
+        // Pre-decoded SVG images
+        // ----------------------------------------
+
+        const decodedImageMap = new Map();
+
+        for (const item of decodedImages) {
+            if (
+                !item ||
+                typeof item.name !== "string" ||
+                !item.bitmap ||
+                typeof item.bitmap.close !== "function"
+            ) {
+                throw new Error("Invalid pre-decoded SVG image.");
+            }
+
+            if (decodedImageMap.has(item.name)) {
+                throw new Error(
+                    "Duplicate decoded SVG image: " + item.name
+                );
+            }
+
+            const bitmap = item.bitmap;
+
+            if (
+                !Number.isSafeInteger(bitmap.width) ||
+                !Number.isSafeInteger(bitmap.height) ||
+                bitmap.width <= 0 ||
+                bitmap.height <= 0 ||
+                bitmap.width > 4096 ||
+                bitmap.height > 4096
+            ) {
+                throw new Error(
+                    "Invalid decoded SVG dimensions: " + item.name
+                );
+            }
+
+            const pixels = bitmap.width * bitmap.height;
+
+            if (
+                !Number.isSafeInteger(pixels) ||
+                pixels > 16_777_216
+            ) {
+                throw new Error(
+                    "Decoded SVG exceeds the image pixel limit: " +
+                    item.name
+                );
+            }
+
+            // Account for the bitmap in the existing image allocation budget.
+            gw_reserveImagePixels(pixels);
+
+            decodedImageMap.set(item.name, bitmap);
+            imageAssets.set(item.name, bitmap);
         }
 
         // ----------------------------------------
@@ -548,6 +607,20 @@
                 continue;
             }
 
+            const isSvg = asset.name.toLowerCase().endsWith(".svg");
+
+            if (isSvg) {
+                // SVGs must have been decoded by the trusted runtime.
+                if (!decodedImageMap.has(asset.name)) {
+                    throw new Error(
+                        "Missing pre-decoded SVG image: " + asset.name
+                    );
+                }
+
+                // Already registered above. Do not decode the data URL.
+                continue;
+            }
+
             const blob = dataURLToBlob(asset.url);
 
             if (!(blob instanceof Blob)) {
@@ -559,7 +632,6 @@
             let bitmap;
 
             try {
-                // Uses the guarded createImageBitmap implementation.
                 bitmap = await createImageBitmap(blob);
 
                 if (
@@ -575,6 +647,7 @@
                 }
 
                 imageAssets.set(asset.name, bitmap);
+
             } catch (error) {
                 if (bitmap && typeof bitmap.close === "function") {
                     bitmap.close();
@@ -605,6 +678,7 @@
             soundAssets.set(asset.name, asset.url);
         }
     }
+
 
 
     function findAsset(map, name) {
@@ -1233,7 +1307,11 @@
         initializeDrawing();
         initializeGearWorks();
 
-        await loadAssets(data.assets || {});
+        await loadAssets(
+            data.assets || {},
+            data.decodedImages || []
+        );
+        
         gw_allocationUsed = 0;
 
         const blob = new Blob(
