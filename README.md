@@ -539,7 +539,7 @@ The sandbox is part of the larger Gear Works project.
 |---|---|
 | [Gear Works](https://gearworks.org) | The educational programming platform. |
 | [Gear Works Editor](https://gearworks.org/editor) | The main editor and project management environment. |
-| [Gear Works Repository](https://github.com/hiruevan/gearworks) | The main editor and project management environment. |
+| [Gear Works Repository](https://github.com/hiruevan/gearworks) | The main project source code location. |
 | [Gear Works Sandbox](https://github.com/hiruevan/gearworks-sandbox) | The isolated project execution environment. |
 
 ---
