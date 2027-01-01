@@ -824,19 +824,35 @@ async function gw_startProject(data) {
 
     /* Create the isolated project worker. */
 
-    const executorResponse = await fetch(GW_EXECUTOR_URL);
+    // Load both trusted scripts.
+    const [executorResponse, libraryResponse] = await Promise.all([
+        fetch(GW_EXECUTOR_URL),
+        fetch("./gearworks-library.js")
+    ]);
 
     if (!executorResponse.ok) {
         throw new Error("Unable to load project executor.");
     }
 
+    if (!libraryResponse.ok) {
+        throw new Error("Unable to load Gear Works library.");
+    }
+
     const executorSource = await executorResponse.text();
+    const librarySource = await libraryResponse.text();
+
+    // Bundle the library before the executor.
+    // The library exposes its factory before the executor tries to access it.
+    const bundledSource = [
+        "/* Gear Works library */",
+        librarySource,
+        "",
+        "/* Gear Works isolated project executor */",
+        executorSource
+    ].join("\n");
 
     const executorBlob = new Blob(
-        [
-            "/* Gear Works isolated project executor */\n",
-            executorSource
-        ],
+        [bundledSource],
         {
             type: "text/javascript"
         }

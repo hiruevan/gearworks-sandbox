@@ -7,7 +7,14 @@
  */
 
 (function () {
-    "use strict";
+   "use strict";
+
+   // Load library
+    const createGearWorksLibrary =
+        self.__GW_LIBRARY_FACTORY__;
+
+    // Remove the temporary global reference.
+    delete self.__GW_LIBRARY_FACTORY__;
 
     // ========================================
     // Globals
@@ -24,23 +31,10 @@
 
     let canvas = null;
     let ctx = null;
+    let library = null;
 
     const imageAssets = new Map();
     const soundAssets = new Map();
-
-    const mouse = {
-        x: 0,
-        y: 0,
-        isDown: false
-    };
-
-    const keyboard = [];
-
-    self.forever = function () {};
-    self.draw = null;
-    self.gearWorks = null;
-    self.mouse = mouse;
-    self.keyboard = keyboard;
 
     // ========================================
     // Allocation Budget
@@ -389,23 +383,6 @@
         }
     }
 
-    function log(message, level = "log") {
-        let output;
-
-        try {
-            output = typeof message === "string"
-                ? message
-                : JSON.stringify(message);
-        } catch (error) {
-            output = String(message);
-        }
-
-        send("GW_CONSOLE", {
-            message: output,
-            level
-        });
-    }
-
     // ========================================
     // Error Handling
     // ========================================
@@ -687,83 +664,6 @@
         const normalized = String(name).replace(/^\/+/, "");
 
         return map.has(normalized) ? normalized : null;
-    }
-
-    // ========================================
-    // Drawing
-    // ========================================
-
-    function initializeDrawing() {
-        ctx = canvas.getContext("2d");
-
-        if (!ctx) {
-            throw new Error(
-                "Unable to initialize the canvas."
-            );
-        }
-
-        draw = ctx;
-        self.draw = draw;
-
-        draw.background = function (color) {
-            const previousColor = this.fillStyle;
-
-            this.fillStyle = color;
-            this.fillRect(
-                0,
-                0,
-                canvas.width,
-                canvas.height
-            );
-
-            this.fillStyle = previousColor;
-        };
-
-        draw.image = function (
-            pUrl,
-            x,
-            y,
-            h = null,
-            w = null,
-            c = null,
-            d = null,
-            e = null,
-            f = null
-        ) {
-            let image = pUrl;
-
-            if (typeof pUrl === "string") {
-                const name = findAsset(imageAssets, pUrl);
-
-                if (name === null) {
-                    throw new Error(
-                        "Image not found: " + pUrl
-                    );
-                }
-
-                image = imageAssets.get(name);
-            }
-
-            if (!image) {
-                throw new Error("Image unavailable.");
-            }
-
-            if (h === null && w === null) {
-                this.drawImage(image, x, y);
-            } else if (
-                c === null &&
-                d === null &&
-                e === null &&
-                f === null
-            ) {
-                this.drawImage(image, x, y, h, w);
-            } else {
-                this.drawImage(
-                    image,
-                    x, y, h, w, c, d, e, f
-                );
-            }
-        };
     }
 
     // ========================================
@@ -1109,167 +1009,51 @@
 
     gw_installOffscreenCanvasGuard();
 
-
     // ========================================
-    // Gear Works API
+    // Private control channel
     // ========================================
 
-    function gw_formatGearWorksLog(message) {
-        let formattedMessage;
+    function initializeChannels(api, control) {
+        apiPort = api;
+        controlPort = control;
 
-        try {
-            if (typeof message === "string") {
-                formattedMessage = message;
-            } else if (message === undefined) {
-                formattedMessage = "undefined";
-            } else if (message === null) {
-                formattedMessage = "null";
-            } else if (typeof message === "object") {
-                formattedMessage = JSON.stringify(message, null, 2);
+        // Capture bound methods before project code runs.
+        apiPost = apiPort.postMessage.bind(apiPort);
+        controlPost = controlPort.postMessage.bind(controlPort);
 
-                if (formattedMessage === undefined) {
-                    formattedMessage = String(message);
-                }
-            } else {
-                formattedMessage = String(message);
+        apiPort.addEventListener("message", function (event) {
+            const message = event.data;
+
+            if (!message || typeof message.type !== "string") {
+                return;
             }
-        } catch (error) {
-            formattedMessage = "[Unable to display value]";
-        }
 
-        return formattedMessage;
-    }
-
-    function initializeGearWorks() {
-        gearWorks = {
-            log(message) {
-                log(gw_formatGearWorksLog(message));
-            },
-
-            warn(message) {
-                log(gw_formatGearWorksLog(message), "warn");
-            },
-
-            error(message) {
-                let text = gw_formatGearWorksLog(message);
-                const error = text instanceof Error
-                    ? text
-                    : new Error(String(text));
-
-                fail(error);
-                throw error;
-            },
-
-            clear() {
-                send("GW_CLEAR_CONSOLE");
-            },
-
-            url(url) {
-                const imageName = findAsset(imageAssets, url);
-
-                if (imageName !== null) {
-                    return imageAssets.get(imageName);
+            if (message.type === "GW_INPUT") {
+                if (running && !projectFailed) {
+                    library.updateInput(message.data);
                 }
 
-                const soundName = findAsset(soundAssets, url);
+                return;
+            }
 
-                if (soundName !== null) {
-                    return soundAssets.get(soundName);
-                }
+            if (message.type === "GW_FRAME") {
+                runFrame();
+            }
+        });
 
-                throw new Error(
-                    "Asset not found: " + url
-                );
-            },
+        apiPort.start();
 
-            playSound(name, repeat = false) {
-                if (typeof name !== "string" || name.length === 0) {
-                    throw new TypeError("Invalid sound name.");
-                }
+        controlPort.addEventListener("message", function (event) {
+            const message = event.data;
 
-                const soundName = findAsset(soundAssets, name);
-
-                if (soundName === null) {
-                    throw new Error("Sound not found: " + name);
-                }
-
-                send("GW_PLAY_SOUND", {
-                    name: soundName,
-                    repeat: Boolean(repeat)
-                });
-            },
-
-            morph(
-                resolution = 800,
-                mainRem = null,
-                trRem = null,
-                blRem = null,
-                brRem = null
-            ) {
-                resolution = Number(resolution);
-
-                if (
-                    !Number.isInteger(resolution) ||
-                    resolution < 1 ||
-                    resolution > 4096
-                ) {
-                    throw new Error("Invalid canvas resolution.");
-                }
-
-                canvas.width = resolution;
-                canvas.height = resolution;
-
-                send("GW_CANVAS_STYLE", {
-                    width: resolution,
-                    height: resolution,
-                    radii: [
-                        mainRem,
-                        trRem,
-                        blRem,
-                        brRem
-                    ]
+            if (message && message.type === "GW_PING") {
+                controlPost({
+                    type: "GW_PONG"
                 });
             }
-        };
+        });
 
-        self.gearWorks = gearWorks;
-    }
-
-    // ========================================
-    // Input
-    // ========================================
-
-    function updateInput(data) {
-        if (!data || typeof data.type !== "string") {
-            return;
-        }
-
-        if (data.type === "mouse") {
-            mouse.x = data.x;
-            mouse.y = data.y;
-        }
-
-        if (data.type == "click") {
-            mouse.isDown = data.isDown;
-        }
-
-        if (data.type === "keydown") {
-            if (!keyboard.includes(data.key)) {
-                keyboard.push(data.key);
-            }
-        }
-
-        if (data.type === "keyup") {
-            const index = keyboard.indexOf(data.key);
-
-            if (index !== -1) {
-                keyboard.splice(index, 1);
-            }
-        }
-
-        if (data.type === "clear") {
-            keyboard.length = 0;
-        }
+        controlPort.start();
     }
 
     // ========================================
@@ -1304,8 +1088,21 @@
 
         canvas = data.canvas;
 
-        initializeDrawing();
-        initializeGearWorks();
+        library = createGearWorksLibrary({
+            send,
+            fail,
+            canvas,
+            imageAssets,
+            soundAssets,
+            findAsset
+        });
+
+        ctx = library.initializeDrawing();
+
+        library.initializeGearWorks();
+
+        self.mouse = library.mouse;
+        self.keyboard = library.keyboard;
 
         await loadAssets(
             data.assets || {},
@@ -1352,53 +1149,6 @@
         running = true;
 
         send("GW_PROJECT_STARTED");
-    }
-
-    // ========================================
-    // Private control channel
-    // ========================================
-
-    function initializeChannels(api, control) {
-        apiPort = api;
-        controlPort = control;
-
-        // Capture bound methods before project code runs.
-        apiPost = apiPort.postMessage.bind(apiPort);
-        controlPost = controlPort.postMessage.bind(controlPort);
-
-        apiPort.addEventListener("message", function (event) {
-            const message = event.data;
-
-            if (!message || typeof message.type !== "string") {
-                return;
-            }
-
-            if (message.type === "GW_INPUT") {
-                if (running && !projectFailed) {
-                    updateInput(message.data);
-                }
-
-                return;
-            }
-
-            if (message.type === "GW_FRAME") {
-                runFrame();
-            }
-        });
-
-        apiPort.start();
-
-        controlPort.addEventListener("message", function (event) {
-            const message = event.data;
-
-            if (message && message.type === "GW_PING") {
-                controlPost({
-                    type: "GW_PONG"
-                });
-            }
-        });
-
-        controlPort.start();
     }
 
     // ========================================
