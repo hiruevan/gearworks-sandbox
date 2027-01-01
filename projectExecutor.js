@@ -31,6 +31,7 @@
 
     let canvas = null;
     let ctx = null;
+    let gearWorks = null;
     let library = null;
 
     const imageAssets = new Map();
@@ -1060,11 +1061,36 @@
     // Execution
     // ========================================
 
+    const GW_TARGET_FRAME_TIME = 1000 / 60;
+
+    let frameNow = 0;
+    let frameLast = null;
+
+    let deltaTime = GW_TARGET_FRAME_TIME;
+    let fps = 60;
+    let delta = 1;
+
     function runFrame() {
         if (!running || projectFailed) return;
 
         try {
+            frameNow = performance.now();
+
+            deltaTime = frameLast === null
+                ? 1000 / 60
+                : frameNow - frameLast;
+
+            frameLast = frameNow;
+
+            fps = deltaTime > 0 ? 1000 / deltaTime : 0;
+            delta = deltaTime / (1000 / 60);
+
+            gearWorks.deltaTime = deltaTime;
+            gearWorks.delta = delta;
+            gearWorks.fps = fps;
+
             self.forever();
+
         } catch (error) {
             fail(error);
             return;
@@ -1098,8 +1124,7 @@
         });
 
         ctx = library.initializeDrawing();
-
-        library.initializeGearWorks();
+        gearWorks = library.initializeGearWorks();
 
         self.mouse = library.mouse;
         self.keyboard = library.keyboard;
