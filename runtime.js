@@ -383,10 +383,6 @@ window.addEventListener("mousemove", function(event) {
 });
 
 window.addEventListener("keydown", function(event) {
-    if (event.isTrusted) {
-        gw_send("GW_AUDIO_UNLOCK");
-    }
-
     gw_sendInput({
         type: "keydown",
         key: event.key
@@ -401,11 +397,6 @@ window.addEventListener("keyup", function(event) {
 });
 
 window.addEventListener("pointerdown", function(event) {
-    if (event.isTrusted) {
-        gw_send("GW_AUDIO_UNLOCK");
-        canvas.focus();
-    }
-
     gw_sendInput({
         type: "click",
         isDown: true
